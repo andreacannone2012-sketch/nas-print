@@ -285,3 +285,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .icon-btn:disabled { opacity: 0.38; cursor: not-allowed; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0.01ms !important; } }
+
+/* Avviso toner basso e pulsante "Riprova" quando il server non risponde */
+.banner.warn-b { align-items: center; background: var(--sc-high, var(--secondary-c)); color: var(--on-surface); border: 1px solid var(--err); }
+.banner.warn-b > div { flex: 1; }
+.banner.warn-b span { display: block; }
+.banner.warn-b .ic { color: var(--err); }
+.banner.warn-b .icon-btn { flex: none; }
+#retry-status { height: 32px; padding: 0 8px; }

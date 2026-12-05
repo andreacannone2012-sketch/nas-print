@@ -391,8 +391,8 @@
         lead.appendChild(f.status === "error" ? ic("err") : ic("refresh", "spin"));
       }
       const txt = el("div", "txt");
-      let sub = fmtSize(f.size);
-      if (f.status === "ready") sub += ` \u00b7 ${pl(f.pages, "pagina", "pagine")}`;
+      let sub = f.size ? fmtSize(f.size) : "";
+      if (f.status === "ready") sub += `${sub ? " \u00b7 " : ""}${pl(f.pages, "pagina", "pagine")}`;
       else if (f.status === "loading") sub = "Preparo l\u2019anteprima\u2026";
       else if (f.status === "queued") sub += " \u00b7 in attesa";
       txt.append(el("div", "hl", f.name), el("div", "sp" + (f.status === "error" ? " err" : ""), f.status === "error" ? f.error : sub));
@@ -434,7 +434,7 @@
       if (!ALLOWED.has(ext)) rejected.push({ ok: false, filename: f.name, error: `Formato \u201c.${ext || "?"}\u201d non supportato.` });
       else if (f.size > MAX_BYTES) rejected.push({ ok: false, filename: f.name, error: `Il file supera il limite di ${fmtSize(MAX_BYTES)}.` });
       else if (f.size === 0) rejected.push({ ok: false, filename: f.name, error: "Il file \u00e8 vuoto." });
-      else if (!files.some((x) => x.file.name === f.name && x.file.size === f.size && x.file.lastModified === f.lastModified)) {
+      else if (!files.some((x) => x.file && x.file.name === f.name && x.file.size === f.size && x.file.lastModified === f.lastModified)) {
         files.push({ id: nextId++, file: f, name: f.name, size: f.size, status: "queued", error: null, token: null, pages: 0, sizes: [], range: "" });
       }
     });
@@ -737,12 +737,13 @@
       if (!data.results) {
         showResults([{ ok: false, filename: "Stampa non avviata", error: data.error || `Errore HTTP ${res.status}` }]);
       } else {
+        data.results.filter((r) => r.ok && r.job_id).forEach((r) => tracked.set(r.job_id, r.filename));
         const done = new Set(data.results.filter((r) => r.ok).map((r) => r.key));
         data.results.forEach((r) => {
           if (!r.expired) return;
           const f = files.find((x) => x.id === r.key);
-          if (f) { f.status = "queued"; f.token = null; f.pages = 0; f.sizes = []; }
-          r.error = "L\u2019anteprima era scaduta: la preparo di nuovo, poi premi Stampa.";
+          if (f && f.file) { f.status = "queued"; f.token = null; f.pages = 0; f.sizes = []; r.error = "L\u2019anteprima era scaduta: la preparo di nuovo, poi premi Stampa."; }
+          else { files = files.filter((x) => x !== f); r.error = "L\u2019anteprima condivisa \u00e8 scaduta: condividi di nuovo il file."; }
         });
         showResults(data.results);
         files = files.filter((f) => !done.has(f.id)); // restano solo i file falliti
@@ -766,11 +767,13 @@
     const map = { idle: "ok", printing: "busy", disabled: "warn", offline: "err", unconfigured: "warn", "cups-down": "err" };
     $("#sq").className = `dot ${map[p.state] || "warn"}`;
     $("#status-text").textContent = p.label + (p.alerts ? ` (${p.alerts})` : "");
+    retryBtn.hidden = true;
+    updateTonerAlert(p);
     const t = $("#toner");
     if (typeof p.toner === "number") {
       t.hidden = false;
       $("#toner-fill").style.width = `${p.toner}%`;
-      $("#toner-fill").className = p.toner <= 10 ? "low" : "";
+      $("#toner-fill").className = p.toner <= (p.toner_warn || 10) ? "low" : "";
       $("#toner-val").textContent = `${p.toner}%`;
     } else {
       t.hidden = true;
@@ -794,18 +797,70 @@
     cancelAllBtn.hidden = jobs.length < 2;
   }
 
+  // ---- avviso toner basso (soglia TONER_WARN dal server) e fine stampa
+  const tonerAlert = $("#toner-alert");
+  const retryBtn = $("#retry-status");
+  const notifyBtn = $("#notify-btn");
+  const tracked = new Map();   // job_id -> nome file, per i lavori inviati da questa pagina
+
+  function updateTonerAlert(p) {
+    const low = typeof p.toner === "number" && p.toner <= (p.toner_warn || 15);
+    if (!low) { tonerAlert.hidden = true; return; }
+    const dismissed = store.get("np:tonerDismissed", null);
+    if (dismissed !== null && p.toner >= dismissed) { tonerAlert.hidden = true; return; } // nascosto finche' non scende ancora
+    $("#toner-alert-title").textContent = `Toner quasi esaurito (${p.toner}%)`;
+    tonerAlert.hidden = false;
+    tonerAlert.dataset.level = p.toner;
+  }
+  $("#toner-alert-close").addEventListener("click", () => {
+    store.set("np:tonerDismissed", Number(tonerAlert.dataset.level));
+    tonerAlert.hidden = true;
+  });
+
+  const canNotify = "Notification" in window && "serviceWorker" in navigator;
+  function updateNotifyBtn() { notifyBtn.hidden = !(canNotify && Notification.permission === "default"); }
+  notifyBtn.addEventListener("click", async () => {
+    try { await Notification.requestPermission(); } finally { updateNotifyBtn(); }
+  });
+  updateNotifyBtn();
+
+  async function notifyDone(name) {
+    const msg = `Stampa terminata: ${name}`;
+    showResults([{ ok: true, filename: "Stampa terminata", message: name }]);
+    if (!canNotify || Notification.permission !== "granted") return;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      await reg.showNotification("Stampa in rete", { body: msg, icon: "/static/icons/icon-192.png", tag: "print-done" });
+    } catch (_) { /* notifica non disponibile */ }
+  }
+
+  function checkTracked(jobs) {
+    const ids = new Set(jobs.map((j) => j.id));
+    tracked.forEach((name, id) => {
+      if (ids.has(id)) return;
+      tracked.delete(id);
+      notifyDone(name);
+    });
+  }
+
   async function refreshStatus() {
     try {
-      const data = await (await fetch("/api/status", { cache: "no-store" })).json();
+      const res = await fetch("/api/status", { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
       setStatus(data.printer);
       renderJobs(data.jobs || []);
+      checkTracked(data.jobs || []);
     } catch (_) {
       $("#sq").className = "dot err";
       $("#status-text").textContent = "Server non raggiungibile";
+      retryBtn.hidden = false;
     }
   }
+  retryBtn.addEventListener("click", refreshStatus);
 
   async function cancelJob(id) {
+    tracked.delete(id);
     try {
       const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (!res.ok) {
@@ -815,10 +870,11 @@
     } finally { refreshStatus(); }
   }
   cancelAllBtn.addEventListener("click", async () => {
+    tracked.clear();
     try { await fetch("/api/jobs", { method: "DELETE" }); } finally { refreshStatus(); }
   });
   $("#refresh").addEventListener("click", refreshStatus);
-  setInterval(() => { if (document.visibilityState === "visible") refreshStatus(); }, 10000);
+  setInterval(() => { if (document.visibilityState === "visible" || tracked.size) refreshStatus(); }, 10000);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshStatus(); });
 
   // ------------------------------------------------------- cronologia
@@ -944,4 +1000,30 @@
   refresh();
   refreshStatus();
   loadHistory();
+
+  // ---- ingressi dall'esterno: file condivisi dal telefono (?shared=) e scorciatoie dell'icona (?action=)
+  async function adoptShared(tokens) {
+    for (const token of tokens) {
+      try {
+        const res = await fetch(`/api/preview/${encodeURIComponent(token)}`, { cache: "no-store" });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+        files.push({ id: nextId++, file: null, name: d.filename, size: 0, status: "ready", error: null, token: d.token, pages: d.pages, sizes: d.sizes, range: "" });
+      } catch (err) {
+        showResults([{ ok: false, filename: "Condivisione", error: `Impossibile aprire un file condiviso: ${err.message}` }]);
+      }
+    }
+    if (files.length && !activeId) setActive(files[0].id);
+    refresh();
+  }
+
+  const params = new URLSearchParams(location.search);
+  const sharedTokens = (params.get("shared") || "").split(",").filter((t) => /^[0-9a-f]{32}$/.test(t));
+  const shareError = params.get("share_error");
+  const action = params.get("action");
+  if (params.has("shared") || shareError || action) history.replaceState(null, "", location.pathname);
+  if (sharedTokens.length) adoptShared(sharedTokens);
+  if (shareError) showResults([{ ok: false, filename: "Condivisione", error: shareError }]);
+  if (action === "scan") { $("#scan-section").scrollIntoView({ block: "start" }); scanBtn.focus({ preventScroll: true }); }
+  if (action === "queue") $("#queue-section").scrollIntoView({ block: "start" });
 })();

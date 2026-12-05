@@ -1,6 +1,8 @@
 """Web-app Flask per stampare su una stampante di rete (Brother MFC-L2710DN) via CUPS/IPP."""
+import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
@@ -11,9 +13,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-from flask import Flask, jsonify, render_template, request, send_file, send_from_directory
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_file
 from PIL import Image, ImageOps
 
 try:  # foto iPhone (HEIC/HEIF): opzionale, se la libreria manca l'app funziona lo stesso
@@ -38,6 +40,8 @@ PREVIEW_ROOT = WORK_ROOT / "previews"
 PREVIEW_TTL = int(os.getenv("PREVIEW_TTL", "1800"))            # secondi di vita di un'anteprima
 PREVIEW_MAX_MB = int(os.getenv("PREVIEW_MAX_MB", "600"))       # spazio massimo per le anteprime
 HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "20"))           # numero massimo di voci in cronologia
+TONER_WARN = int(os.getenv("TONER_WARN", "15"))                 # sotto questa % l'interfaccia avvisa che il toner e' basso
+SHARE_MAX_FILES = 10                                            # file accettati in una sola condivisione dal telefono
 
 _parsed = urlparse(PRINTER_URI)
 PRINTER_HOST = _parsed.hostname or "192.168.1.141"
@@ -61,6 +65,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("nas-print")
 
 app = Flask(__name__)
+
+
+def _compute_build_id():
+    """Impronta di interfaccia e template: cambia a ogni deploy e versiona la cache del service worker."""
+    h = hashlib.sha1()
+    root = Path(app.root_path)
+    files = sorted(Path(app.static_folder).rglob("*")) + [root / "templates" / "index.html"]
+    for f in files:
+        if f.is_file():
+            h.update(f.relative_to(root).as_posix().encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()[:10]
+
+
+BUILD_ID = os.getenv("BUILD_ID") or _compute_build_id()
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024 * 5  # totale richiesta (piu' file)
 
 _lo_lock = threading.Lock()        # LibreOffice: una conversione alla volta
@@ -226,7 +245,8 @@ def toner_level():
 
 def printer_status():
     reachable = tcp_reachable()
-    info = {"name": PRINTER_NAME, "uri": PRINTER_URI, "reachable": reachable, "alerts": None, "toner": None}
+    info = {"name": PRINTER_NAME, "uri": PRINTER_URI, "reachable": reachable, "alerts": None, "toner": None,
+            "toner_warn": TONER_WARN}
     try:
         if not cups_up():
             info.update(state="cups-down", label="Servizio CUPS non attivo")
@@ -610,13 +630,15 @@ def index():
         accept=",".join("." + e for e in sorted(ALLOWED_EXT)),
         printer_name=PRINTER_NAME,
         printer_host=PRINTER_HOST,
+        build_id=BUILD_ID,
     )
 
 
 @app.get("/sw.js")
 def service_worker():
-    """Service worker dalla root per poter controllare tutta l'applicazione."""
-    response = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+    """Service worker dalla root; l'id del deploy ne cambia il contenuto e quindi la cache a ogni aggiornamento."""
+    body = (Path(app.static_folder) / "sw.js").read_text(encoding="utf-8").replace("__BUILD_ID__", BUILD_ID)
+    response = Response(body, mimetype="application/javascript")
     response.headers["Service-Worker-Allowed"] = "/"
     response.headers["Cache-Control"] = "no-cache"
     return response
@@ -632,12 +654,8 @@ def api_status():
     return jsonify(printer=printer_status(), jobs=list_jobs())
 
 
-@app.post("/api/preview")
-def api_preview():
-    """Converte il file in PDF (una sola volta) e ne restituisce pagine e dimensioni."""
-    fs = request.files.get("file")
-    if not fs or not fs.filename:
-        return jsonify(error="Nessun file ricevuto."), 400
+def create_preview(fs):
+    """Converte un upload in PDF dentro una nuova cartella di anteprima. Ritorna token, nome, pagine e dimensioni."""
     token = uuid.uuid4().hex
     d = PREVIEW_ROOT / token
     d.mkdir(parents=True)
@@ -649,16 +667,89 @@ def api_preview():
         for f in d.iterdir():  # via originale e intermedi: servono solo doc.pdf e le miniature
             if f != final and f.is_file():
                 f.unlink()
-    except AppError as e:
+        (d / "meta.json").write_text(json.dumps({"filename": original}), encoding="utf-8")
+    except Exception:
         shutil.rmtree(d, ignore_errors=True)
+        raise
+    return {"token": token, "filename": original, "pages": pages, "sizes": sizes}
+
+
+@app.post("/api/preview")
+def api_preview():
+    """Converte il file in PDF (una sola volta) e ne restituisce pagine e dimensioni."""
+    fs = request.files.get("file")
+    if not fs or not fs.filename:
+        return jsonify(error="Nessun file ricevuto."), 400
+    try:
+        data = create_preview(fs)
+    except AppError as e:
         log.warning("Anteprima fallita per '%s': %s", fs.filename, e.message)
         return jsonify(error=e.message), e.status
     except Exception:
-        shutil.rmtree(d, ignore_errors=True)
         log.exception("Errore imprevisto nell'anteprima di '%s'", fs.filename)
         return jsonify(error="Errore interno imprevisto. Controlla i log del container."), 500
     gc_previews()
-    return jsonify(token=token, filename=original, pages=pages, sizes=sizes)
+    return jsonify(**data)
+
+
+@app.get("/api/preview/<token>")
+def api_preview_info(token):
+    """Dati di un'anteprima gia' pronta (usato dopo una condivisione dal telefono)."""
+    d = preview_dir(token)
+    pages, sizes = pdf_info(d / "doc.pdf")
+    try:
+        name = json.loads((d / "meta.json").read_text(encoding="utf-8")).get("filename") or "documento"
+    except (OSError, ValueError):
+        name = "documento"
+    return jsonify(token=token, filename=name, pages=pages, sizes=sizes)
+
+
+# Tipi MIME che i selettori di Android mandano senza un'estensione nel nome
+_MIME_EXT = {
+    "application/pdf": "pdf", "image/heic": "heic", "image/heif": "heif", "image/jpeg": "jpg",
+    "application/msword": "doc", "text/plain": "txt", "application/rtf": "rtf", "text/rtf": "rtf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-powerpoint": "ppt", "application/vnd.ms-excel": "xls",
+    "application/vnd.oasis.opendocument.text": "odt", "application/vnd.oasis.opendocument.presentation": "odp",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+}
+
+
+def _name_with_extension(fs):
+    """Se il nome condiviso non ha un'estensione valida la deduce dal tipo MIME."""
+    name = fs.filename or "documento"
+    if Path(name).suffix.lower().lstrip(".") in ALLOWED_EXT:
+        return name
+    mime = (fs.mimetype or "").lower()
+    ext = _MIME_EXT.get(mime) or (mimetypes.guess_extension(mime) or "").lstrip(".")
+    return f"{name}.{ext}" if ext in ALLOWED_EXT else name
+
+
+@app.post("/share")
+def share_target():
+    """Web Share Target: riceve i file dal menu Condividi di Android, prepara le anteprime e apre l'app."""
+    files = [f for f in request.files.getlist("files") if f and f.filename][:SHARE_MAX_FILES]
+    if not files:
+        return redirect("/?share_error=" + quote("Nessun file ricevuto dalla condivisione."), 303)
+    tokens, errors = [], []
+    for fs in files:
+        fs.filename = _name_with_extension(fs)
+        try:
+            tokens.append(create_preview(fs)["token"])
+        except AppError as e:
+            errors.append(f"{fs.filename}: {e.message}")
+        except Exception:
+            log.exception("Errore imprevisto nella condivisione di '%s'", fs.filename)
+            errors.append(f"{fs.filename}: errore interno imprevisto.")
+    gc_previews()
+    query = []
+    if tokens:
+        query.append("shared=" + ",".join(tokens))
+    if errors:
+        query.append("share_error=" + quote(" ".join(errors)[:500]))
+    return redirect("/?" + "&".join(query), 303)
 
 
 @app.get("/api/preview/<token>/page/<int:n>.jpg")
@@ -931,6 +1022,8 @@ def app_error(e):
 
 @app.errorhandler(413)
 def too_large(_e):
+    if request.path == "/share":
+        return redirect("/?share_error=" + quote(f"Condivisione troppo grande (limite {MAX_UPLOAD_MB} MB per file)."), 303)
     return jsonify(error=f"Caricamento troppo grande (limite {MAX_UPLOAD_MB} MB per file)."), 413
 
 
