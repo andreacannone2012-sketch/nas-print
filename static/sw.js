@@ -11,7 +11,8 @@ const APP_SHELL = [
   "/static/manifest.webmanifest",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
-  "/static/icons/icon-512-maskable.png"
+  "/static/icons/icon-512-maskable.png",
+  "/static/icons/icon-512-monochrome.png"
 ];
 
 self.addEventListener("install", (event) => {
