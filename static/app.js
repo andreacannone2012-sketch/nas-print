@@ -942,54 +942,216 @@
   });
 
   // ------------------------------------------------------- scansione
+  // Una "sessione" accumula le pagine scansionate (dal vetro una alla volta, o dal caricatore in blocco):
+  // le si controlla nell'anteprima (ruota / sposta / elimina) e alla fine si scarica un unico PDF.
   const scanMsg = $("#scan-token");
+  const scanPagesBox = $("#scan-pages");
+  const scanCount = $("#scan-count");
+  const scanGrid = $("#scan-grid");
+  const scanDiscardBtn = $("#scan-discard");
+  const slb = $("#slb");
+  const slbImg = $("#slb-img");
+  const slbPrev = $("#slb-prev");
+  const slbNext = $("#slb-next");
+  let scanToken = store.get("np:scan", null);
+  let scanPages = [];
+  let scanBusy = false;
+  let slbIndex = 0;
+
+  const scanUrl = (id, s) => `/api/scan/${scanToken}/page/${id}.jpg?s=${s}`;
+  const plural = (n) => `${n} ${n === 1 ? "pagina" : "pagine"}`;
+
+  function setScanMsg(text) {
+    scanStatusDiv.hidden = !text;
+    scanMsg.textContent = text || "";
+  }
+
+  function setScanBusy(b) {
+    scanBusy = b;
+    scanBtn.disabled = b;
+    renderScanPages();
+  }
+
+  function renderScanPages() {
+    scanBtn.textContent = scanBusy ? "Scansione in corso\u2026" : scanPages.length ? "Aggiungi pagine" : "Avvia scansione";
+    scanPagesBox.hidden = scanPages.length === 0;
+    scanGrid.replaceChildren();
+    if (!scanPages.length) return;
+    scanCount.textContent = plural(scanPages.length);
+    scanDownloadBtn.disabled = scanBusy;
+    scanDiscardBtn.disabled = scanBusy;
+    scanPages.forEach((id, i) => {
+      const li = el("li", "scan-pg");
+      const th = el("button", "scan-th st");
+      th.type = "button";
+      th.setAttribute("aria-label", `Ingrandisci pagina ${i + 1}`);
+      const img = el("img");
+      img.alt = `Pagina ${i + 1}`;
+      img.loading = "lazy";
+      img.src = scanUrl(id, "s");
+      th.append(img, el("span", "scan-num", String(i + 1)));
+      th.addEventListener("click", () => openScanZoom(i));
+      const tools = el("div", "scan-tools");
+      const mk = (icon, label, fn, cls) => {
+        const b = el("button", `icon-btn st${cls ? " " + cls : ""}`);
+        b.type = "button";
+        b.title = label;
+        b.setAttribute("aria-label", `${label} (pagina ${i + 1})`);
+        b.disabled = scanBusy;
+        b.appendChild(ic(icon));
+        b.addEventListener("click", fn);
+        return b;
+      };
+      const left = mk("prev", "Sposta prima", () => scanEdit(id, "move", { dir: -1 }));
+      const right = mk("next", "Sposta dopo", () => scanEdit(id, "move", { dir: 1 }));
+      left.disabled = scanBusy || i === 0;
+      right.disabled = scanBusy || i === scanPages.length - 1;
+      tools.append(
+        left,
+        mk("rotate", "Ruota di 90\u00b0", () => scanEdit(id, "rotate", { deg: 90 })),
+        mk("delete", "Elimina pagina", () => scanEdit(id, "delete", {}), "err"),
+        right
+      );
+      li.append(th, tools);
+      scanGrid.appendChild(li);
+    });
+  }
+
+  function applyScanStatus(st) {
+    scanPages = st.pages || [];
+    renderScanPages();
+  }
+
+  function scanReset() {
+    scanToken = null;
+    scanPages = [];
+    store.set("np:scan", null);
+    if (slb.open) slb.close();
+    renderScanPages();
+  }
+
+  async function scanEdit(id, action, payload) {
+    if (scanBusy || !scanToken) return;
+    try {
+      const res = await fetch(`/api/scan/${scanToken}/pages/${id}/${action}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) { setScanMsg(data.error || "Operazione non riuscita."); if (res.status === 404) { scanReset(); } return; }
+      applyScanStatus(data);
+      setScanMsg(data.count ? "" : "Nessuna pagina: avvia una nuova scansione.");
+    } catch (_) {
+      setScanMsg("Impossibile contattare il server.");
+    }
+  }
 
   scanBtn.addEventListener("click", async () => {
-    const source = (form.querySelector('input[name="scan-source"]:checked') || document.querySelector('input[name="scan-source"]:checked')).value;
-    scanBtn.disabled = true;
-    scanStatusDiv.hidden = false;
-    scanDownloadBtn.hidden = true;
-    scanMsg.textContent = "Avvio scansione\u2026";
+    const checked = document.querySelector('input[name="scan-source"]:checked');
+    const source = checked ? checked.value : "flatbed";
+    setScanBusy(true);
+    setScanMsg("Avvio scansione\u2026");
     try {
       const body = new FormData();
       body.append("source", source);
+      if (scanToken) body.append("token", scanToken);
       const res = await fetch("/api/scan", { method: "POST", body });
       const data = await res.json();
       if (res.ok) {
-        scanMsg.textContent = "Scansione in corso\u2026";
-        startScanPolling(data.token);
+        scanToken = data.token;
+        store.set("np:scan", scanToken);
+        setScanMsg("Scansione in corso\u2026");
+        startScanPolling();
       } else {
-        scanMsg.textContent = data.error || "Errore nella scansione.";
-        scanBtn.disabled = false;
+        if (res.status === 404) scanReset();
+        setScanMsg(data.error || "Errore nella scansione.");
+        setScanBusy(false);
       }
-    } catch (e) {
-      scanMsg.textContent = "Impossibile contattare il server.";
-      scanBtn.disabled = false;
+    } catch (_) {
+      setScanMsg("Impossibile contattare il server.");
+      setScanBusy(false);
     }
   });
 
-  function startScanPolling(token) {
+  function startScanPolling() {
     if (scanInterval) clearInterval(scanInterval);
     scanInterval = setInterval(async () => {
       try {
-        const res = await fetch(`/api/scan/${token}/status`);
+        const res = await fetch(`/api/scan/${scanToken}/status`, { cache: "no-store" });
+        if (res.status === 404) { clearInterval(scanInterval); scanReset(); setScanMsg("Sessione di scansione scaduta."); setScanBusy(false); return; }
         if (!res.ok) throw new Error("status");
-        const status = await res.json();
-        if (status.status === "ready") {
+        const st = await res.json();
+        if (st.status === "ready" || st.status === "error") {
           clearInterval(scanInterval);
-          scanMsg.textContent = `Pronto: ${status.pages} ${status.pages === 1 ? "pagina" : "pagine"}.`;
-          scanDownloadBtn.hidden = false;
-          scanDownloadBtn.onclick = () => { window.open(`/api/scan/${token}/download`, "_blank"); };
+          scanBusy = false;
           scanBtn.disabled = false;
-        } else if (status.status === "error") {
-          clearInterval(scanInterval);
-          scanMsg.textContent = status.error || "Errore nella scansione.";
-          scanBtn.disabled = false;
+          applyScanStatus(st);
+          if (st.status === "error") setScanMsg(st.error || "Errore nella scansione.");
+          else setScanMsg([`Aggiunte ${plural(st.added)}.`, st.notice].filter(Boolean).join(" "));
         }
-      } catch {
-        // Continua a pollare
+      } catch (_) {
+        // continua a pollare
       }
-    }, 2000);
+    }, 1500);
+  }
+
+  scanDownloadBtn.addEventListener("click", () => {
+    if (scanToken && scanPages.length) window.open(`/api/scan/${scanToken}/download`, "_blank");
+  });
+
+  scanDiscardBtn.addEventListener("click", async () => {
+    if (!scanToken || !window.confirm(`Scartare ${plural(scanPages.length)} scansionate?`)) return;
+    await fetch(`/api/scan/${scanToken}`, { method: "DELETE" }).catch(() => {});
+    scanReset();
+    setScanMsg("");
+  });
+
+  // ingrandimento di una pagina scansionata
+  function showScanZoom() {
+    const id = scanPages[slbIndex];
+    $("#slb-title").textContent = `Pagina ${slbIndex + 1}`;
+    $("#slb-sub").textContent = `di ${scanPages.length}`;
+    slbImg.alt = `Pagina ${slbIndex + 1}`;
+    slbImg.src = scanUrl(id, "l");
+    $("#slb-count").textContent = `${slbIndex + 1} / ${scanPages.length}`;
+    slbPrev.disabled = slbIndex === 0;
+    slbNext.disabled = slbIndex === scanPages.length - 1;
+    [slbIndex - 1, slbIndex + 1].forEach((i) => { if (scanPages[i]) new Image().src = scanUrl(scanPages[i], "l"); });
+  }
+  function openScanZoom(i) {
+    slbIndex = i;
+    showScanZoom();
+    if (!slb.open) slb.showModal();
+  }
+  function slbStep(d) {
+    const i = slbIndex + d;
+    if (i < 0 || i >= scanPages.length) return;
+    slbIndex = i;
+    showScanZoom();
+  }
+  slbPrev.addEventListener("click", () => slbStep(-1));
+  slbNext.addEventListener("click", () => slbStep(1));
+  $("#slb-close").addEventListener("click", () => slb.close());
+  slb.addEventListener("click", (e) => { if (e.target === slb) slb.close(); });
+  slb.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") { e.preventDefault(); slbStep(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); slbStep(1); }
+  });
+  slb.addEventListener("close", () => { slbImg.removeAttribute("src"); });
+
+  // dopo un ricaricamento della pagina riprende la sessione ancora in vita sul server
+  async function scanRestore() {
+    if (!scanToken) return;
+    try {
+      const res = await fetch(`/api/scan/${scanToken}/status`, { cache: "no-store" });
+      if (!res.ok) { scanReset(); return; }
+      const st = await res.json();
+      applyScanStatus(st);
+      if (st.status === "pending" || st.status === "scanning") {
+        setScanBusy(true);
+        setScanMsg("Scansione in corso\u2026");
+        startScanPolling();
+      }
+    } catch (_) { /* server non raggiungibile: la sessione resta salvata */ }
   }
 
   // ------------------------------------------------------------------ avvio
@@ -1000,6 +1162,7 @@
   refresh();
   refreshStatus();
   loadHistory();
+  scanRestore();
 
   // ---- ingressi dall'esterno: file condivisi dal telefono (?shared=) e scorciatoie dell'icona (?action=)
   async function adoptShared(tokens) {

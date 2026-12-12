@@ -293,3 +293,20 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
 .banner.warn-b .ic { color: var(--err); }
 .banner.warn-b .icon-btn { flex: none; }
 #retry-status { height: 32px; padding: 0 8px; }
+
+/* Scansione a piu' pagine */
+.scan-hint { margin: 12px 0 0; font-size: 12px; line-height: 16px; color: var(--on-surface-v); }
+.scan-status { margin-top: 12px; color: var(--on-surface-v); }
+#scan-pages { margin-top: 16px; }
+#scan-pages > .btn { margin-top: 16px; }
+.scan-grid { list-style: none; margin: 12px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 14px 10px; }
+.scan-pg { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.scan-th { position: relative; width: 100%; padding: 0; border: 0; background: #fff; border-radius: 4px; box-shadow: 0 0 0 1px var(--outline-v), 0 1px 3px rgba(0, 0, 0, 0.2); cursor: zoom-in; overflow: hidden; aspect-ratio: 210 / 297; display: flex; align-items: center; justify-content: center; }
+.scan-th:hover { box-shadow: 0 0 0 2px var(--primary), 0 1px 3px rgba(0, 0, 0, 0.2); }
+.scan-th img { max-width: 100%; max-height: 100%; display: block; }
+.scan-num { position: absolute; left: 6px; top: 6px; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 11px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 12px; line-height: 22px; font-weight: 500; text-align: center; }
+.scan-tools { display: flex; justify-content: center; gap: 0; }
+.scan-tools .icon-btn { width: 36px; height: 36px; }
+.scan-tools .icon-btn .ic { width: 20px; height: 20px; }
+.scan-tools .icon-btn.err { color: var(--err); }
+.scan-big { display: block; max-width: min(86vw, 560px); max-height: 66vh; background: #fff; box-shadow: 0 0 0 1px var(--outline-v), 0 1px 3px rgba(0, 0, 0, 0.2); }

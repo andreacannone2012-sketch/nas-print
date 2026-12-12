@@ -33,6 +33,8 @@
   <symbol id="i-zoom" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14zm2.5-4h-2v2H9v-2H7V9h2V7h1v2h2v1z"/></symbol>
   <symbol id="i-prev" viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></symbol>
   <symbol id="i-next" viewBox="0 0 24 24"><path d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M15.55 5.55 11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11a7.9 7.9 0 0 0-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02a7.9 7.9 0 0 0 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42 1.42 1.41A7.9 7.9 0 0 0 19.93 13h-2.02a5.9 5.9 0 0 1-1.02 2.48z"/></symbol>
+  <symbol id="i-delete" viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></symbol>
   <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z"/></symbol>
 </svg>
 
@@ -196,10 +198,18 @@
         <label><input type="radio" name="scan-source" value="adf"><span><svg class="ic ck" aria-hidden="true"><use href="#i-check"/></svg>Caricatore (ADF)</span></label>
       </div>
     </fieldset>
+    <p class="scan-hint">Dal vetro scansioni una pagina alla volta: dopo ognuna puoi aggiungerne altre, controllarle nell'anteprima e scaricare un unico PDF.</p>
     <button id="scan-btn" type="button" class="btn st">Avvia scansione</button>
     <div id="scan-status" class="scan-status" hidden>
-      <span id="scan-token"></span>
-      <button id="scan-download" type="button" class="btn tonal st" hidden>Scarica PDF</button>
+      <span id="scan-token" role="status"></span>
+    </div>
+    <div id="scan-pages" hidden>
+      <div class="pv-tools">
+        <p id="scan-count" class="pv-info"></p>
+        <button id="scan-discard" type="button" class="text-btn err st">Scarta tutto</button>
+      </div>
+      <ul id="scan-grid" class="scan-grid"></ul>
+      <button id="scan-download" type="button" class="btn tonal st">Scarica PDF</button>
     </div>
   </section>
 
@@ -221,6 +231,19 @@
     <button type="button" id="lb-prev" class="icon-btn tonal st" aria-label="Precedente"><svg class="ic" aria-hidden="true"><use href="#i-prev"/></svg></button>
     <span id="lb-count"></span>
     <button type="button" id="lb-next" class="icon-btn tonal st" aria-label="Successivo"><svg class="ic" aria-hidden="true"><use href="#i-next"/></svg></button>
+  </div>
+</dialog>
+
+<dialog id="slb" aria-labelledby="slb-title">
+  <div class="lb-head">
+    <div class="lb-t"><strong id="slb-title"></strong><span id="slb-sub"></span></div>
+    <button type="button" id="slb-close" class="icon-btn st" aria-label="Chiudi"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="lb-body"><img id="slb-img" class="scan-big" alt=""></div>
+  <div class="lb-nav">
+    <button type="button" id="slb-prev" class="icon-btn tonal st" aria-label="Pagina precedente"><svg class="ic" aria-hidden="true"><use href="#i-prev"/></svg></button>
+    <span id="slb-count"></span>
+    <button type="button" id="slb-next" class="icon-btn tonal st" aria-label="Pagina successiva"><svg class="ic" aria-hidden="true"><use href="#i-next"/></svg></button>
   </div>
 </dialog>
 

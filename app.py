@@ -889,10 +889,13 @@ SCAN_TIMEOUT = int(os.getenv("SCAN_TIMEOUT", "240"))
 SCAN_ROOT = WORK_ROOT / "scans"
 SCAN_TTL = int(os.getenv("SCAN_TTL", "3600"))  # vita dei PDF scansionati (secondi)
 SCAN_SOURCES = {"flatbed", "adf"}
+SCAN_MAX_PAGES = int(os.getenv("SCAN_MAX_PAGES", "60"))  # pagine massime per sessione
+PAGE_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 
 _scans = {}                        # token -> stato della scansione
 _scans_lock = threading.Lock()
 _scan_run_lock = threading.Lock()  # lo scanner fa una scansione alla volta
+_scan_pdf_lock = threading.Lock()  # un solo PDF alla volta (memoria)
 
 
 def write_sane_config():
@@ -922,97 +925,268 @@ def find_scanner():
 def _set_scan(token, **kw):
     with _scans_lock:
         _scans.setdefault(token, {}).update(kw)
+        _scans[token]["touched"] = time.time()
+
+
+def _scan_get(token):
+    """Copia dello stato di una sessione di scansione (None se non esiste)."""
+    if not TOKEN_RE.match(token):
+        return None
+    with _scans_lock:
+        s = _scans.get(token)
+        if s is None:
+            return None
+        s["touched"] = time.time()
+        return {**s, "pages": list(s.get("pages", []))}
+
+
+def _scan_public(state):
+    return {
+        "status": state.get("status", "idle"),
+        "pages": state.get("pages", []),
+        "count": len(state.get("pages", [])),
+        "max_pages": SCAN_MAX_PAGES,
+        "error": state.get("error"),
+        "notice": state.get("notice"),
+        "added": state.get("added", 0),
+    }
 
 
 def _scan_worker(token, source):
     scan_dir = SCAN_ROOT / token
+    inc = scan_dir / f"in-{uuid.uuid4().hex[:8]}"
     try:
+        inc.mkdir(parents=True, exist_ok=True)
         with _scan_run_lock:
-            _set_scan(token, status="scanning")
+            _set_scan(token, status="scanning", error=None, notice=None, added=0)
             dev = find_scanner()
             cmd = ["scanimage", "-d", dev, "--format=jpeg", "--resolution", SCAN_DPI, "--mode", "Color"]
             if source == "adf":
-                cmd += ["--source", "ADF", f"--batch={scan_dir}/page-%03d.jpg"]
+                cmd += ["--source", "ADF", f"--batch={inc}/page-%03d.jpg"]
             else:
-                cmd += ["-o", str(scan_dir / "page-001.jpg")]
+                cmd += ["-o", str(inc / "page-001.jpg")]
             r = run(cmd, SCAN_TIMEOUT)
-            pages = sorted(scan_dir.glob("page-*.jpg"))
+            files = sorted(inc.glob("page-*.jpg"))
             # con l'ADF scanimage esce con errore quando i fogli finiscono: conta solo se ci sono pagine
-            if not pages or (source != "adf" and r.returncode != 0):
+            if not files or (source != "adf" and r.returncode != 0):
                 detail = (r.stderr or r.stdout or "").strip()[-300:]
                 raise AppError("Scansione non riuscita." + (f" Dettaglio: {detail}" if detail else ""), 502)
-            imgs = [Image.open(p) for p in pages]
-            try:
-                imgs = [im if im.mode in ("RGB", "L") else im.convert("RGB") for im in imgs]
-                imgs[0].save(scan_dir / "scan.pdf", "PDF", resolution=float(SCAN_DPI),
-                             save_all=True, append_images=imgs[1:])
-            finally:
-                for im in imgs:
-                    im.close()
-            for p in pages:
-                p.unlink(missing_ok=True)
-        _set_scan(token, status="ready", pages=len(pages))
-        log.info("Scansione %s completata (%d pag)", token[:8], len(pages))
+        with _scans_lock:
+            st = _scans[token]
+            room = max(0, SCAN_MAX_PAGES - len(st.get("pages", [])))
+            new_ids = []
+            for p in files[:room]:
+                pid = uuid.uuid4().hex[:8]
+                p.replace(scan_dir / f"{pid}.jpg")
+                new_ids.append(pid)
+            st.setdefault("pages", []).extend(new_ids)
+            st.update(status="ready", added=len(new_ids), touched=time.time(), error=None,
+                      notice=(f"Limite di {SCAN_MAX_PAGES} pagine raggiunto: le pagine in piu' sono state scartate."
+                              if len(files) > room else None))
+        log.info("Scansione %s: +%d pag", token[:8], len(new_ids))
     except AppError as e:
         log.warning("Scansione fallita: %s", e.message)
         _set_scan(token, status="error", error=e.message)
     except Exception:
         log.exception("Errore imprevisto durante la scansione")
         _set_scan(token, status="error", error="Errore interno durante la scansione. Controlla i log del container.")
+    finally:
+        shutil.rmtree(inc, ignore_errors=True)
 
 
 def gc_scans():
     now = time.time()
     with _scans_lock:
-        old = [t for t, s in _scans.items() if now - s.get("created", now) > SCAN_TTL]
+        old = [t for t, s in _scans.items()
+               if s.get("status") not in ("pending", "scanning")
+               and now - s.get("touched", s.get("created", now)) > SCAN_TTL]
         for t in old:
             _scans.pop(t, None)
-    if SCAN_ROOT.exists():
+        live = set(_scans)
+    for t in old:
+        shutil.rmtree(SCAN_ROOT / t, ignore_errors=True)
+    if SCAN_ROOT.exists():  # cartelle orfane (es. dopo un riavvio)
         for d in SCAN_ROOT.iterdir():
             try:
-                if d.is_dir() and now - d.stat().st_mtime > SCAN_TTL:
+                if d.is_dir() and d.name not in live and now - d.stat().st_mtime > SCAN_TTL:
                     shutil.rmtree(d, ignore_errors=True)
             except OSError:
                 pass
 
 
+def _scan_drop_files(token, pid):
+    for p in (SCAN_ROOT / token).glob(f"{pid}*.jpg"):
+        p.unlink(missing_ok=True)
+
+
+def scan_thumb(token, pid, size):
+    """Miniatura ('s') o ingrandimento ('l') di una pagina scansionata, in cache accanto all'originale."""
+    d = SCAN_ROOT / token
+    src = d / f"{pid}.jpg"
+    if not src.exists():
+        return None
+    out = d / f"{pid}-{size}.jpg"
+    if out.exists():
+        return out
+    w = THUMB_WIDTH[size]
+    with _render_sem:
+        if out.exists():
+            return out
+        tmp = d / f"t{pid}{size}{uuid.uuid4().hex[:6]}.jpg"
+        try:
+            with Image.open(src) as im:
+                im.draft("RGB", (w * 2, w * 2))
+                im = im.convert("RGB")
+                im.thumbnail((w, w * 2))
+                im.save(tmp, "JPEG", quality=82)
+            tmp.replace(out)
+        except (OSError, ValueError):
+            tmp.unlink(missing_ok=True)
+            return None
+    return out
+
+
+def build_scan_pdf(token):
+    """PDF con le pagine nell'ordine attuale della sessione."""
+    d = SCAN_ROOT / token
+    with _scans_lock:
+        pages = list(_scans[token].get("pages", []))
+    sig = ",".join(pages)
+    pdf = d / "scan.pdf"
+    sigfile = d / "scan.sig"
+    with _scan_pdf_lock:
+        if pdf.exists() and sigfile.exists() and sigfile.read_text() == sig:
+            return pdf
+        imgs = [Image.open(d / f"{pid}.jpg") for pid in pages]
+        tmp = d / f"t{uuid.uuid4().hex[:6]}.pdf"
+        try:
+            imgs = [im if im.mode in ("RGB", "L") else im.convert("RGB") for im in imgs]
+            imgs[0].save(tmp, "PDF", resolution=float(SCAN_DPI), save_all=True, append_images=imgs[1:])
+            tmp.replace(pdf)
+            sigfile.write_text(sig)
+        finally:
+            for im in imgs:
+                im.close()
+            tmp.unlink(missing_ok=True)
+    return pdf
+
+
 @app.post("/api/scan")
 def api_scan():
-    """Avvia una scansione (source=flatbed|adf) e restituisce un token per il polling."""
-    source = (request.form.get("source") or (request.get_json(silent=True) or {}).get("source") or "flatbed").lower()
+    """Avvia una scansione (source=flatbed|adf). Con 'token' di una sessione esistente aggiunge le pagine a quella."""
+    data = request.get_json(silent=True) or {}
+    source = (request.form.get("source") or data.get("source") or "flatbed").lower()
     if source not in SCAN_SOURCES:
         return jsonify(error="Origine di scansione non valida."), 400
-    if _scan_run_lock.locked():
-        return jsonify(error="Una scansione e' gia' in corso."), 409
-    token = uuid.uuid4().hex
+    token = request.form.get("token") or data.get("token")
+    with _scans_lock:
+        if token:
+            st = _scans.get(token) if TOKEN_RE.match(token) else None
+            if st is None:
+                return jsonify(error="Sessione di scansione scaduta: ricomincia."), 404
+            if st.get("status") in ("pending", "scanning"):
+                return jsonify(error="Una scansione e' gia' in corso."), 409
+            if len(st.get("pages", [])) >= SCAN_MAX_PAGES:
+                return jsonify(error=f"Limite di {SCAN_MAX_PAGES} pagine raggiunto."), 400
+        elif _scan_run_lock.locked() or any(s.get("status") in ("pending", "scanning") for s in _scans.values()):
+            return jsonify(error="Una scansione e' gia' in corso."), 409
+        else:
+            token = uuid.uuid4().hex
+            _scans[token] = {"pages": [], "created": time.time()}
+        _scans[token].update(status="pending", error=None, notice=None, added=0, touched=time.time())
     (SCAN_ROOT / token).mkdir(parents=True, exist_ok=True)
-    _set_scan(token, status="pending", created=time.time())
     threading.Thread(target=_scan_worker, args=(token, source), daemon=True, name="scan").start()
     return jsonify(ok=True, token=token)
 
 
 @app.get("/api/scan/<token>/status")
 def api_scan_status(token):
-    if not TOKEN_RE.match(token):
-        return jsonify(error="Scansione non trovata."), 404
-    with _scans_lock:
-        state = dict(_scans.get(token) or {})
+    state = _scan_get(token)
     if not state:
         return jsonify(error="Scansione non trovata."), 404
-    return jsonify(state)
+    return jsonify(_scan_public(state))
+
+
+@app.get("/api/scan/<token>/page/<pid>.jpg")
+def api_scan_page(token, pid):
+    state = _scan_get(token)
+    if not state or not PAGE_ID_RE.match(pid) or pid not in state["pages"]:
+        return jsonify(error="Pagina non trovata."), 404
+    size = request.args.get("s", "s")
+    out = scan_thumb(token, pid, size if size in THUMB_WIDTH else "s")
+    if out is None:
+        return jsonify(error="Pagina non disponibile."), 404
+    resp = send_file(out, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "private, max-age=600"
+    return resp
+
+
+@app.post("/api/scan/<token>/pages/<pid>/<action>")
+def api_scan_page_edit(token, pid, action):
+    """Modifica una pagina della sessione: delete, rotate (deg=90|180|270 orario), move (dir=-1|1)."""
+    if not PAGE_ID_RE.match(pid) or action not in ("delete", "rotate", "move"):
+        return jsonify(error="Richiesta non valida."), 400
+    data = request.get_json(silent=True) or {}
+    with _scans_lock:
+        st = _scans.get(token) if TOKEN_RE.match(token) else None
+        if st is None:
+            return jsonify(error="Scansione non trovata."), 404
+        if st.get("status") in ("pending", "scanning"):
+            return jsonify(error="Attendi la fine della scansione."), 409
+        pages = st.setdefault("pages", [])
+        if pid not in pages:
+            return jsonify(error="Pagina non trovata."), 404
+        i = pages.index(pid)
+        st["touched"] = time.time()
+        if action == "delete":
+            pages.pop(i)
+            _scan_drop_files(token, pid)
+        elif action == "move":
+            j = i + (1 if data.get("dir") == 1 else -1)
+            if 0 <= j < len(pages):
+                pages[i], pages[j] = pages[j], pages[i]
+        else:
+            deg = data.get("deg", 90)
+            ops = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
+            if deg not in ops:
+                return jsonify(error="Rotazione non valida."), 400
+            d = SCAN_ROOT / token
+            new = uuid.uuid4().hex[:8]  # nuovo id: cosi' il browser non riusa la miniatura vecchia
+            try:
+                with Image.open(d / f"{pid}.jpg") as im:
+                    im.load()
+                    im.transpose(ops[deg]).convert("RGB").save(d / f"{new}.jpg", "JPEG", quality=95)
+            except (OSError, ValueError):
+                return jsonify(error="Impossibile ruotare la pagina."), 500
+            pages[i] = new
+            _scan_drop_files(token, pid)
+        return jsonify(_scan_public({**st, "pages": list(pages)}))
+
+
+@app.delete("/api/scan/<token>")
+def api_scan_discard(token):
+    with _scans_lock:
+        st = _scans.get(token) if TOKEN_RE.match(token) else None
+        if st is not None and st.get("status") in ("pending", "scanning"):
+            return jsonify(error="Attendi la fine della scansione."), 409
+        _scans.pop(token, None)
+    if TOKEN_RE.match(token):
+        shutil.rmtree(SCAN_ROOT / token, ignore_errors=True)
+    return jsonify(ok=True)
 
 
 @app.get("/api/scan/<token>/download")
 def api_scan_download(token):
-    if not TOKEN_RE.match(token):
-        return jsonify(error="Scansione non trovata."), 404
-    with _scans_lock:
-        state = dict(_scans.get(token) or {})
-    pdf_path = SCAN_ROOT / token / "scan.pdf"
-    if state.get("status") != "ready" or not pdf_path.exists():
+    state = _scan_get(token)
+    if not state or not state["pages"] or state.get("status") in ("pending", "scanning"):
         return jsonify(error="Scansione non pronta."), 404
-    return send_file(pdf_path, mimetype="application/pdf", as_attachment=True,
-                     download_name=f"scansione-{token[:8]}.pdf")
+    try:
+        pdf = build_scan_pdf(token)
+    except (OSError, ValueError):
+        log.exception("Creazione del PDF di scansione non riuscita")
+        return jsonify(error="Impossibile creare il PDF."), 500
+    return send_file(pdf, mimetype="application/pdf", as_attachment=True,
+                     download_name=f"scansione-{time.strftime('%Y%m%d-%H%M')}.pdf")
 
 
 @app.errorhandler(AppError)
